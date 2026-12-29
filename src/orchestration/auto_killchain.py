@@ -511,6 +511,13 @@ class AutoKillChain:
             if not cmd:
                 continue
 
+            from src.security.gate import check_command
+            gate = check_command(cmd, target=self.target)
+            if not gate.allowed:
+                _kc_print(gate.reason)
+                result.raw_outputs[tool_id] = f"BLOCKED: {gate.reason}"
+                continue
+
             _kc_print(f"  ▶ Running: {tool_id}...", end="", flush=True)
 
             try:

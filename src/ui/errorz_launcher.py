@@ -88,6 +88,13 @@ HOST     = os.getenv("ERRZ_HOST", "127.0.0.1")
 HTTP_PORT = int(os.getenv("ERRZ_PORT",    "8765"))
 WS_PORT   = int(os.getenv("ERRZ_WS_PORT", "8766"))
 
+# ── Security — not wrapped in try/except on purpose. If these can't load,
+#    the launcher must not start, because it would run commands unguarded.
+from src.security.gate import check_command, gate_target
+from src.security.local_access import (
+    origin_allowed, refusal_reason, remote_access_enabled,
+)
+
 # ── Framework import ──────────────────────────────────────────────────────────
 try:
     from src.core.tool_executor import ToolExecutor
@@ -479,7 +486,13 @@ _WS_LOOP = None
 # SHELL UTILITIES
 # ═══════════════════════════════════════════════════════════════════════════
 
-def run_shell(cmd: str, timeout: int = 60) -> dict:
+def run_shell(cmd: str, timeout: int = 60, tool: str = "shell", target: str = "") -> dict:
+    """Run a shell command. Pass tool + target when it attacks something, so
+    the safety gate can check authorization and not just dangerous patterns."""
+    gate = check_command(cmd, tool=tool, target=gate_target(tool, target))
+    if not gate.allowed:
+        return {"stdout": "", "stderr": gate.reason, "error": gate.reason,
+                "returncode": -1, "command": cmd, "status": "blocked"}
     try:
         result = subprocess.run(cmd, shell=True, capture_output=True,
                                 text=True, timeout=timeout)
@@ -650,7 +663,8 @@ def route_command(cmd: str) -> dict:
             "enum4linux":   f"enum4linux -a {target}",
             "ffuf":         f"ffuf -u http://{target}/FUZZ -w /usr/share/wordlists/dirb/common.txt",
         }
-        return run_shell(cmds.get(tool, f"{tool} {target}"), timeout=120)
+        return run_shell(cmds.get(tool, f"{tool} {target}"), timeout=120,
+                         tool=tool, target=target)
 
     # ── System info ───────────────────────────────────────────────────────
     if any(x in lower for x in _status_triggers):
@@ -1222,6 +1236,14 @@ async def _run_demo_step(websocket, session_id, state):
     if step is None:
         return
 
+    gate = check_command(step.command)
+    if not gate.allowed:
+        _active_demos.pop(session_id, None)
+        await websocket.send(json.dumps({"type": "error", "data": gate.reason}))
+        await websocket.send(json.dumps({"type": "done",
+            "data": "[ERR0RS] Demo stopped by the safety gate."}))
+        return
+
     # Send the "running" marker so the UI knows the command is live
     await websocket.send(json.dumps({
         "type": "system",
@@ -1425,6 +1447,17 @@ async def ws_terminal_handler(websocket):
         {"type": "error",      "data": "PTY fork failed"}
         {"type": "done",       "data": "[ERR0RS] Process complete."}
     """
+    # Browsers do NOT apply CORS to WebSockets, so check the caller ourselves
+    # before anything else. This socket runs commands.
+    _req     = getattr(websocket, "request", None)          # websockets >= 14
+    _headers = _req.headers if _req is not None else websocket.request_headers
+    _refused = refusal_reason(websocket.remote_address[0], _headers.get("Host"),
+                              _headers.get("Origin"), HTTP_PORT)
+    if _refused:
+        log.warning("[security] refused WebSocket: %s", _refused)
+        await websocket.close(1008, "Forbidden")
+        return
+
     session_id = id(websocket)
     _ws_clients[session_id] = websocket
     proc = None
@@ -1983,6 +2016,17 @@ async def ws_terminal_handler(websocket):
                     }))
                     continue
 
+                # ── Safety gate ───────────────────────────────────────
+                gate = check_command(
+                    final_cmd, tool=intent.get("tool") or "",
+                    target=gate_target(intent.get("tool"), intent.get("target")),
+                )
+                if not gate.allowed:
+                    await websocket.send(json.dumps({"type": "error", "data": gate.reason}))
+                    await websocket.send(json.dumps({"type": "done",
+                        "data": "[ERR0RS] Blocked by the safety gate."}))
+                    continue
+
                 # Emit the command being run
                 await websocket.send(json.dumps({
                     "type": "system",
@@ -2114,7 +2158,11 @@ class ERR0RSHandler(SimpleHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
         self.send_header("Pragma", "no-cache")
         self.send_header("Expires", "0")
-        self.send_header("Access-Control-Allow-Origin",  "*")
+        # Name our own pages only. "*" let any website read these responses.
+        _origin = self.headers.get("Origin") if getattr(self, "headers", None) else None
+        if _origin and origin_allowed(_origin, HTTP_PORT):
+            self.send_header("Access-Control-Allow-Origin", _origin)
+        self.send_header("Vary", "Origin")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
         super().end_headers()
@@ -2127,10 +2175,26 @@ class ERR0RSHandler(SimpleHTTPRequestHandler):
                 ctype = ctype + "; charset=utf-8"
         return ctype
 
+    def _refuse_untrusted(self) -> bool:
+        """Send a 403 and return True unless this request may use the server."""
+        # Fetch-Site only matters for the API; following a link to a page is fine.
+        site   = self.headers.get("Sec-Fetch-Site") if self.path.startswith("/api/") else None
+        reason = refusal_reason(self.client_address[0], self.headers.get("Host"),
+                                self.headers.get("Origin"), HTTP_PORT, site)
+        if reason is None:
+            return False
+        log.warning("[security] refused %s %s: %s",
+                    self.command, self.path.split("?")[0], reason)
+        self.close_connection = True
+        self._json({"status": "forbidden", "error": f"Refused: {reason}"}, 403)
+        return True
+
     def do_OPTIONS(self):
+        if self._refuse_untrusted(): return
         self.send_response(200); self.end_headers()
 
     def do_GET(self):
+        if self._refuse_untrusted(): return
         try:
             if self.path in ("/health", "/api/health"):
                 self._json({"status": "ok", "version": "3.0",
@@ -2380,6 +2444,7 @@ class ERR0RSHandler(SimpleHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError): pass
 
     def do_POST(self):
+        if self._refuse_untrusted(): return
         try:
             length  = int(self.headers.get("Content-Length", 0))
             body    = self.rfile.read(length)
@@ -2582,7 +2647,8 @@ class ERR0RSHandler(SimpleHTTPRequestHandler):
                 params = payload.get("params",{})
                 if not tool: self._json({"error":"no tool"}); return
                 self._json(run_tool_async(tool,target,params) if FRAMEWORK_LOADED and target
-                           else run_shell(f"{tool} {target}", timeout=120))
+                           else run_shell(f"{tool} {target}", timeout=120,
+                                          tool=tool, target=target))
 
             elif self.path == "/api/shell":
                 cmd     = (payload.get("cmd") or payload.get("command","")).strip()
@@ -2599,7 +2665,9 @@ class ERR0RSHandler(SimpleHTTPRequestHandler):
                     command = payload.get("command") or build_command_from_flags(tool, target, flags, fvals)
                     spawn_result = spawn_terminal_with_command(command, tool)
                     self._json({
-                        "status":  "launched" if "pid" in spawn_result else "error",
+                        "status":  "launched" if "pid" in spawn_result
+                                   else spawn_result.get("status", "error"),
+                        "error":   spawn_result.get("error"),
                         "command": command,
                         "tool":    tool,
                         "target":  target,
@@ -2616,7 +2684,11 @@ class ERR0RSHandler(SimpleHTTPRequestHandler):
                     if not command:
                         self._json({"error": "no command"}); return
                     result = spawn_terminal_with_command(command, tool)
-                    self._json({"status": "fired", "result": result})
+                    if result.get("error"):
+                        self._json({"status": result.get("status", "error"),
+                                    "error": result["error"], "result": result})
+                    else:
+                        self._json({"status": "fired", "result": result})
                 else:
                     self._json({"error": "Terminal Bridge not loaded"})
 
@@ -2932,7 +3004,7 @@ class ERR0RSHandler(SimpleHTTPRequestHandler):
                 target = payload.get("target", "").strip()
                 if WIZARD_ENGINE and cmd:
                     final_cmd = apply_target(cmd, target) if target else cmd
-                    self._json(run_shell(final_cmd, timeout=120))
+                    self._json(run_shell(final_cmd, timeout=120, tool=tool or "shell", target=target))
                 else:
                     self._json({"status": "error", "error": "Missing cmd or wizard engine not loaded"})
 
@@ -4067,6 +4139,9 @@ def start_server():
     print(f"[ERR0RS] HTTP API    → {url}/api/command")
     print(f"[ERR0RS] Teach API   → {url}/api/teach")
     print(f"[ERR0RS] Shell API   → {url}/api/shell")
+    if remote_access_enabled():
+        print("[ERR0RS] ⚠️  ERRZ_ALLOWED_ORIGINS is set. If ERRZ_HOST is a network address,")
+        print("[ERR0RS]     anyone on that network can run commands here. There is no login.")
     if WEBSOCKETS_OK:
         print(f"[ERR0RS] Live Term   → ws://{HOST}:{WS_PORT}")
     print(f"[ERR0RS] Ctrl+C to stop\n")

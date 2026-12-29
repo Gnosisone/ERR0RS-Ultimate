@@ -22,8 +22,23 @@ document called out explicitly:
 ## How the gate works
 
 Every tool execution flows through `src/security/gate.py::check_tool_execution()`.
-That function gets called at the top of both `BaseTool.execute()` and
-`BasePlugin.stream()` — the two single chokepoints for tool execution in ERR0RS.
+`BaseTool`, `BasePlugin` and `ToolExecutor` call it directly.
+
+Anything that has a command line instead of a tool object calls `check_command()`,
+which finds every host in the command and checks each one. That covers the web
+launcher's shell and live terminal, demo steps, the desktop terminal, Phoenix tools,
+the operator, the autonomous agent and the kill chain. The recon engine and the
+agent also check their target once before they start.
+
+If a known network tool runs and the gate can't tell what it's aimed at
+(`nmap myserver`), it refuses. Use an IP, a full hostname or a URL.
+
+**Limits.** The gate stops mistakes. It isn't a sandbox. It can't see inside scripts,
+and it doesn't treat general commands like `curl` as attacks. Standalone modules under
+`src/tools/` that start their own processes aren't covered unless they use `BaseTool`.
+
+The web servers also refuse requests from other websites and other machines before
+any of this runs. See `src/security/local_access.py`.
 
 The gate checks four things, in order:
 
@@ -105,8 +120,9 @@ looks like:
 Today you'd hand-craft this file or use Python directly:
 
 ```python
+from pathlib import Path
 from src.security.authorization import AuthorizationManager
-mgr = AuthorizationManager("~/.err0rs/authorization.json")
+mgr = AuthorizationManager(str(Path.home() / ".err0rs" / "authorization.json"))
 auth = mgr.create_authorization(
     client_name="Acme Corp",
     targets=["acme.example.com", "10.20.30.0/24"],

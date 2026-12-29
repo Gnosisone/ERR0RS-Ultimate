@@ -1017,9 +1017,15 @@ def _resolve_binary(cmd: str) -> str:
     return cmd
 
 
-def _run_tool(cmd: str, timeout: int, broadcast: Callable) -> str:
+def _run_tool(cmd: str, timeout: int, broadcast: Callable, target: str = "") -> str:
     """Execute a shell command, streaming output via broadcast callback."""
     cmd = _resolve_binary(cmd)   # fix shadowed binaries (e.g. bogus nuclei in PATH)
+    # The LLM helps build this command, so check every host it names.
+    from src.security.gate import check_command
+    gate = check_command(cmd, target=target)
+    if not gate.allowed:
+        broadcast({"type": "error", "data": gate.reason})
+        return ""
     broadcast({"type": "output", "data": f"$ {cmd}"})
     stdout_lines = []
     try:
@@ -1084,6 +1090,14 @@ class PentestAgent:
             goal=goal,
             phase=goal_cfg["phases"][0],
         )
+
+        from src.security.gate import check_tool_execution
+        gate = check_tool_execution("agent", target, f"agent {target}")
+        if not target.strip() or not gate.allowed:
+            self._state.running = False
+            self._state.abort_reason = "Blocked by the safety gate"
+            self.broadcast({"type": "error", "data": gate.reason})
+            return self._state
 
         self._thread = threading.Thread(
             target=self._run_loop,
@@ -1211,7 +1225,8 @@ class PentestAgent:
                 pass
 
             start_time = time.time()
-            stdout = _run_tool(cmd, tool_def.get("timeout", 120), self.broadcast)
+            stdout = _run_tool(cmd, tool_def.get("timeout", 120), self.broadcast,
+                               target=state.target)
             duration = time.time() - start_time
 
             # ── ANALYZE: extract findings ─────────────────────────────────────

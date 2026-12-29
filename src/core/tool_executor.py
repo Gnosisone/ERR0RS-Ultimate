@@ -22,6 +22,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 
+from src.security.gate import check_tool_execution, gate_target
+
 logger = logging.getLogger(__name__)
 
 
@@ -36,6 +38,7 @@ class ToolStatus(Enum):
     FAILED    = "failed"
     TIMEOUT   = "timeout"
     NOT_FOUND = "not_found"
+    BLOCKED   = "blocked"                    # refused by the safety gate
 
 
 @dataclass
@@ -299,10 +302,21 @@ class ToolExecutor:
         else:
             cmd_str = build_generic(tool_name, target, params)
 
-        # 3. Timeout
+        # 3. Safety gate — same check BaseTool and BasePlugin make
+        gate = check_tool_execution(
+            tool_name=tool_name, target=gate_target(tool_name, target), command=cmd_str,
+        )
+        if not gate.allowed:
+            logger.warning("BLOCKED %s: %s", tool_name, gate.source)
+            return ToolResult(
+                tool_name=tool_name, command=cmd_str, status=ToolStatus.BLOCKED,
+                stderr=gate.reason, error=gate.reason,
+            )
+
+        # 4. Timeout
         timeout = params.get("timeout", DEFAULT_TIMEOUTS.get(tool_name, 120))
 
-        # 4. Execute
+        # 5. Execute
         return await self._execute(tool_name, cmd_str, timeout)
 
     # ------------------------------------------------------------------

@@ -79,6 +79,11 @@ def spawn_terminal_with_command(command: str, tool: str = "") -> dict:
     from a background server process.
     Returns {"pid": int, "status": "launched"} or {"error": str}
     """
+    from src.security.gate import check_command
+    gate = check_command(command, tool=tool)
+    if not gate.allowed:
+        return {"error": gate.reason, "status": "blocked"}
+
     terminal = detect_terminal()
     title    = f"ERR0RS — {tool.upper()} Live Session" if tool else "ERR0RS Terminal"
     env      = _gui_env()

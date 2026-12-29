@@ -301,6 +301,15 @@ def run_tool(tool_name: str, args: list, timeout: int = 300,
                 )
 
     cmd_str = " ".join(cmd_parts)
+
+    from src.security.gate import check_command
+    gate = check_command(cmd_str, tool=tool_name)
+    if not gate.allowed:
+        return PhoenixToolResult(
+            tool=tool_name, command=cmd_str, stdout="", stderr=gate.reason,
+            returncode=-1, duration=0.0, success=False,
+        )
+
     t_start = time.time()
     stdout_buf = []
     stderr_buf = []

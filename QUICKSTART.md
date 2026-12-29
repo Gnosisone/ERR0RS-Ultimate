@@ -52,7 +52,7 @@ python main.py
 # Live dashboard at http://127.0.0.1:5000
 python main.py --dashboard
 
-# FastAPI server at http://0.0.0.0:8000/docs
+# FastAPI server at http://127.0.0.1:8000/docs
 python main.py --api
 
 # Run a workflow directly

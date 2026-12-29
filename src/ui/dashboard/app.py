@@ -24,6 +24,7 @@ def create_app(
     ctx=None,
     secret_key: str = None,
     debug: bool = False,
+    port: int = 5000,
 ):
     """
     Flask application factory.
@@ -50,9 +51,26 @@ def create_app(
         or os.environ.get("ERR0RS_SECRET", "err0rs-dev-secret-change-in-prod")
     )
 
+    from flask import jsonify, request
+    from src.security.local_access import allowed_origins, refusal_reason
+
+    def refused():
+        return refusal_reason(request.remote_addr or "", request.headers.get("Host"),
+                              request.headers.get("Origin"), port,
+                              request.headers.get("Sec-Fetch-Site")
+                              if request.path.startswith(("/api", "/socket.io")) else None)
+
+    app.config["REQUEST_REFUSED"] = refused     # the socket handlers need it too
+
+    @app.before_request
+    def _local_only():
+        reason = refused()
+        if reason:
+            return jsonify({"status": "forbidden", "error": f"Refused: {reason}"}), 403
+
     socketio = SocketIO(
         app,
-        cors_allowed_origins="*",
+        cors_allowed_origins=sorted(allowed_origins(port)),
         async_mode="threading",
         logger=False,
         engineio_logger=False,
@@ -117,6 +135,9 @@ def _register_socket_handlers(socketio, app):
 
     @socketio.on("connect")
     def handle_connect():
+        # Socket.IO traffic skips Flask's before_request, so check it here.
+        if app.config["REQUEST_REFUSED"]():
+            return False
         ctx = app.config.get("SHARED_CTX")
         if ctx:
             sio_emit("session_summary", ctx.summary())
@@ -185,6 +206,7 @@ def run_dashboard(
         workflow_engine  = workflow_engine,
         ctx              = ctx,
         debug            = debug,
+        port             = port,
     )
     if not app:
         return

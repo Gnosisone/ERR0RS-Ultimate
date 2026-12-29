@@ -235,6 +235,14 @@ class Operator:
         else:
             cmd_str = f"{tool} " + " ".join(str(a) for a in args)
 
+        # Check here as well as in phoenix_bridge, because the desktop terminal
+        # below runs the command too.
+        from src.security.gate import check_command, gate_target
+        gate = check_command(cmd_str, tool=tool, target=gate_target(tool, target))
+        if not gate.allowed:
+            self.say(gate.reason, "narrator")
+            return {"status": "blocked", "reply": gate.reason}
+
         if reason:
             self.say(f"💡 {reason}", "narrator")
         self.say(f"▶ Running: {cmd_str}", "narrator",

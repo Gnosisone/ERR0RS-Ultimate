@@ -425,7 +425,7 @@ def interactive_mode(ai, agent_type="red_team", ctx=None, pm=None,
                 print(f"  📚 {', '.join(sources[:3])}\n")
 
 
-def start_api(ai, host="0.0.0.0", port=8000, ctx=None, pm=None,
+def start_api(ai, host="127.0.0.1", port=8000, ctx=None, pm=None,
               hardware_manager=None, workflow_engine=None, report_generator=None):
     """FastAPI REST server (existing + new routes)."""
     try:
@@ -436,6 +436,10 @@ def start_api(ai, host="0.0.0.0", port=8000, ctx=None, pm=None,
         sys.exit(1)
 
     app = FastAPI(title="ERR0RS ULTIMATE API", version="3.5.0")
+
+    # There is no login here, so only this machine and our own pages get in.
+    from src.security.local_access import protect_fastapi
+    protect_fastapi(app, port)
 
     @app.get("/")
     def root():
@@ -642,7 +646,7 @@ if __name__ == "__main__":
 
     elif args.api:
         start_api(
-            ai, host=args.host or "0.0.0.0", port=args.port or 8000,
+            ai, host=args.host or "127.0.0.1", port=args.port or 8000,
             ctx=ctx, pm=pm, hardware_manager=hardware_manager,
             workflow_engine=workflow_engine, report_generator=report_generator,
         )

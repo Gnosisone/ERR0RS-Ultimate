@@ -409,8 +409,15 @@ class ReconEngine:
             self._emit("[RECON] Already running. Stop first.")
             return self._state
 
+        from src.security.gate import check_tool_execution
         self._stop_flag.clear()
         self._state = ReconState(target=target)
+
+        gate = check_tool_execution("recon", target, f"recon {target}")
+        if not target.strip() or not gate.allowed:
+            self._state.running = False
+            self.broadcast({"type": "error", "data": gate.reason})
+            return self._state
 
         self._thread = threading.Thread(
             target=self._run,

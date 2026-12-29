@@ -52,13 +52,14 @@ import ipaddress
 import logging
 import os
 import re
+import shlex
 import sys
 import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
-from .authorization import AuthorizationManager
+from .authorization import AuthorizationManager, target_host
 from .guardrails import EthicalGuardrails
 
 log = logging.getLogger(__name__)
@@ -126,13 +127,9 @@ def _is_lab_target(target: str) -> bool:
     if not target:
         return False
 
-    # Strip URL scheme + port + path
-    cleaned = target.strip().lower()
-    cleaned = re.sub(r"^[a-z]+://", "", cleaned)
-    cleaned = cleaned.split("/", 1)[0]
-    cleaned = cleaned.split(":", 1)[0] if cleaned.count(":") == 1 else cleaned
-    # IPv6 with brackets in URLs: [::1]
-    cleaned = cleaned.strip("[]")
+    cleaned = target_host(target)
+    if not cleaned:
+        return False
 
     if cleaned in _LAB_HOSTNAMES:
         return True
@@ -146,17 +143,13 @@ def _is_lab_target(target: str) -> bool:
         if cleaned in explicit_set:
             return True
 
-    # Try parsing as an IP and checking against lab nets
+    # An IP or a CIDR range. A range must sit entirely inside a lab network,
+    # otherwise 10.0.0.0/1 would quietly include half the internet.
     try:
-        ip = ipaddress.ip_address(cleaned)
-        for net in _LAB_NETS:
-            if ip in net:
-                return True
+        net = ipaddress.ip_network(cleaned)
     except ValueError:
-        # Not an IP — bare hostname like "example.com" → NOT a lab target
-        pass
-
-    return False
+        return False   # Bare hostname like "example.com" → NOT a lab target
+    return any(net.version == lab.version and net.subnet_of(lab) for lab in _LAB_NETS)
 
 
 def _lab_mode_enabled() -> bool:
@@ -300,7 +293,7 @@ def check_tool_execution(
         "You have two ways to proceed:",
         "",
         "  1. Create an authorization record for this engagement:",
-        "       python3 -m src.security.cli_authorize --target {tgt} --client 'YourClient'",
+        "       see 'Option 2' in docs/SAFETY_GATE.md",
         "",
         "  2. If you OWN the target (lab VM, your own machine), enable lab mode:",
         "       Add to .env:   ERR0RS_LAB_MODE=1",
@@ -314,6 +307,126 @@ def check_tool_execution(
         source="no_authorization",
         risk=risk,
     )
+
+
+# For these tools the "target" is a hash, a file or a search term, not a host.
+LOCAL_INPUT_TOOLS = {"hashcat", "john", "searchsploit"}
+
+
+def gate_target(tool_name: Optional[str], target: Optional[str]) -> str:
+    """The target the gate should judge: empty when the tool attacks no host."""
+    if (tool_name or "").lower() in LOCAL_INPUT_TOOLS:
+        return ""
+    return target or ""
+
+
+# ── Checking a whole command line ────────────────────────────────────────
+
+# Tools that reach out to a target. If one of these runs and we can't tell
+# what it is aimed at, refuse instead of guessing.
+NETWORK_TOOLS = {
+    "nmap", "masscan", "rustscan", "naabu", "nikto", "gobuster", "ffuf", "wfuzz",
+    "feroxbuster", "dirb", "dirsearch", "whatweb", "nuclei", "sqlmap", "wpscan",
+    "dalfox", "xsstrike", "hydra", "medusa", "ncrack", "patator", "subfinder",
+    "amass", "theharvester", "dnsrecon", "dnsenum", "fierce", "enum4linux",
+    "enum4linux-ng", "crackmapexec", "netexec", "nxc", "smbclient", "smbmap",
+    "rpcclient", "evil-winrm", "kerbrute", "autorecon", "commix", "httpx",
+}
+
+# Words that run another command. The real tool comes after them.
+_WRAPPERS = {"sudo", "doas", "env", "nohup", "time", "timeout", "nice", "stdbuf",
+             "proxychains", "proxychains4", "exec"}
+
+_FILE_EXTENSIONS = (
+    "txt|lst|json|jsonl|xml|html?|csv|log|md|pdf|py|rb|sh|pl|js|php|aspx?|jsp|conf|"
+    "cfg|ini|ya?ml|nse|rules?|gz|zip|tar|bak|db|sqlite|out|gnmap|nmap|pcap|pcapng|"
+    "cap|hccapx|hash|hashes|pem|key|crt|jar|exe|elf|bin|png|jpe?g"
+)
+_TARGET_RE = re.compile(
+    r"""(?P<url>[a-z][a-z0-9+.\-]*://[^\s'"<>|;,]+)
+      | (?<![\w./\-])(?P<ip>\d{1,3}(?:\.\d{1,3}){3}(?:/\d{1,2})?)(?![\w.])
+      | (?<![\w./\-])(?P<host>localhost|(?:[a-z0-9_](?:[a-z0-9_\-]*[a-z0-9])?\.)+[a-z][a-z0-9\-]*[a-z0-9])
+        (?![\w\-(])""",
+    re.IGNORECASE | re.VERBOSE,
+)
+
+
+def find_targets(command: str) -> list:
+    """Every URL, IP and hostname in a command line, skipping file names."""
+    found = []
+    for m in _TARGET_RE.finditer(command):
+        value = m.group(0)
+        if m.group("host") and re.search(rf"\.(?:{_FILE_EXTENSIONS})$", value, re.I):
+            continue
+        if value != "0.0.0.0":            # "listen everywhere", not a target
+            found.append(value)
+    # IPv6 addresses don't suit a regex, so try each word.
+    for word in command.replace(",", " ").split():
+        if word.count(":") >= 2:
+            try:
+                found.append(str(ipaddress.ip_network(word.strip("[]'\""), strict=False)))
+            except ValueError:
+                pass
+    return found
+
+
+def _tools_in(command: str) -> list:
+    """The program each part of a pipeline runs, with its arguments."""
+    parts = []
+    for piece in re.split(r"\|\|?|&&?|;|\n|\$\(|`", command):
+        try:
+            words = shlex.split(piece)
+        except ValueError:
+            words = piece.split()
+        while words:
+            first = os.path.basename(words[0]).lower()
+            if first in _WRAPPERS or "=" in first or first.startswith("-") or first[:1].isdigit():
+                words = words[1:]
+                continue
+            parts.append((first, words[1:]))
+            break
+    return parts
+
+
+def check_command(command: str, tool: str = "", target: str = "") -> GateDecision:
+    """
+    Gate a full command line, for callers that have text and not a Tool object.
+
+    Every host the command names must be authorized, not just the one the
+    caller declared. Commands that don't involve a security tool (`ls`, `git
+    clone`) only get the dangerous-pattern check, so the shell stays usable.
+
+    This stops mistakes. It is not a sandbox: someone who hides a tool in a
+    script or variable on their own machine can still get around it.
+    """
+    declared = (tool or "").lower()
+    if declared == "shell":
+        declared = ""
+    programs = _tools_in(command)
+    names    = {name for name, _ in programs} | ({declared} if declared else set())
+    aimed    = names & NETWORK_TOOLS or (declared and declared not in LOCAL_INPUT_TOOLS)
+    label    = declared or next(iter(sorted(names & NETWORK_TOOLS)), "shell")
+
+    if not aimed:
+        return check_tool_execution(label, "", command)
+
+    # `nmap --version` and `nmap -h` touch nothing.
+    if programs and all(args in (["-h"], ["--help"], ["--version"], ["-V"]) for _, args in programs):
+        return check_tool_execution(label, "", command)
+
+    targets = ([target] if target and target.strip() else []) + find_targets(command)
+    if not targets and names & NETWORK_TOOLS:
+        return GateDecision(
+            allowed=False, source="unknown_target",
+            reason=(f"❌ Can't tell what '{label}' is aimed at, so it was not run.\n"
+                    "Use an IP address, a full hostname or a URL as the target."),
+        )
+    decision = check_tool_execution(label, "", command)
+    for item in targets:
+        if not decision.allowed:
+            break
+        decision = check_tool_execution(label, item, command)
+    return decision
 
 
 # ── Test helpers ─────────────────────────────────────────────────────────

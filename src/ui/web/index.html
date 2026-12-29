@@ -2143,7 +2143,7 @@ termInput.addEventListener('keydown', async (e) => {
 
   const out    = result.stdout || result.error || 'No output';
   const status = result.status || 'done';
-  const color  = status === 'error' ? 'error' : status === 'timeout' ? 'warn' : 'success';
+  const color  = (status === 'error' || status === 'blocked') ? 'error' : status === 'timeout' ? 'warn' : 'success';
   const lines  = out.split('\n').filter(l => l.trim()).slice(0, 25);
 
   setTimeout(() => {

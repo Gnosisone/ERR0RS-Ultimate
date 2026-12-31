@@ -51,28 +51,3 @@ LLM providers, local RAG, education, and reporting
   subprocess-based tool integrations, and hardware adapters.
 - **Testing and tooling:** pytest, with Black, Ruff, and mypy configured in
   `pyproject.toml`.
-
-## Three high-impact improvements
-
-1. **Unify authorization and execution across every entry point.** CLI,
-   REST, SocketIO, plugins, and workflows can all initiate operations. Put
-   authorization, scope checks, timeouts, audit events, and result handling
-   behind one well-defined execution contract, then cover each entry point
-   with integration tests. This is especially important in a safety-critical
-   application, where divergent paths can undermine otherwise strong
-   controls.
-
-2. **Consolidate duplicate or competing implementations.** The repository
-   includes multiple teaching-engine paths, separate synchronous and
-   asynchronous LLM routers, several tool-registry JSON versions, and
-   multiple orchestration layers. Establish canonical implementations and
-   compatibility boundaries where needed. This would reduce behavioral
-   drift and make future changes easier to review and test.
-
-3. **Add enforced CI checks and reconcile project references.** Tests exist,
-   but there is no checked-in GitHub Actions workflow to enforce tests,
-   linting, or registry validation. There is also source-of-truth drift: for
-   example, the README advertises v3.7.0 while `pyproject.toml` identifies
-   v3.5.0, and architecture/backend documents describe layouts or provider
-   priorities that differ from current code. CI and maintained documentation
-   would catch regressions earlier and make setup expectations more reliable.
